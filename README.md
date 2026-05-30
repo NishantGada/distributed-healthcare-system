@@ -1,43 +1,50 @@
-# Health Insurance Plan REST API
+# Health Insurance Plan API — NestJS + GraphQL
 
-A REST API for managing health insurance plans, backed by Redis, RabbitMQ, and
-Elasticsearch, with Google OAuth 2.0 for authentication.
+A distributed system for managing health insurance plans. The API is built with
+**NestJS + GraphQL** and is backed by **Redis** (write-side store), **RabbitMQ**
+(event bus), and **Elasticsearch** (search/query side), with **Google OAuth 2.0**
+for authentication.
+
+> **Branches:** `main` holds the original Python/Flask + REST implementation.
+> **`v2` (this branch)** replaces the API with NestJS + GraphQL; the
+> Elasticsearch indexer (`consumer.py`) is still Python.
 
 ## Architecture
 
 When a plan is created/updated/deleted, the API responds immediately after
-writing to Redis and dropping a message on a RabbitMQ queue. A separate
-background worker (`consumer.py`) reads that queue and indexes the data into
+writing to Redis and publishing an event to RabbitMQ. A separate background
+worker (`consumer.py`) consumes that event and indexes the data into
 Elasticsearch, preserving the nested parent–child relationships.
 
 ```
-Client (Bearer token)
-      │  POST/PATCH/DELETE /plans
+GraphQL client (Authorization: Bearer <Google ID token>)
+      │  query / mutation
       ▼
-  app.py ──validate──▶ use_case_schema.py
-      │   ──store────▶ Redis            (source of truth for GET)
-      │   ──publish──▶ RabbitMQ queue
+  NestJS API (nest-api/)
+      │   ──store────▶ Redis            (write-side store / source of truth)
+      │   ──publish──▶ RabbitMQ queue   { operation, data }
       ▼
   responds immediately
                         ┊ (asynchronously)
                         ▼
-                   consumer.py ──index──▶ Elasticsearch (searchable)
+                   consumer.py ──index──▶ Elasticsearch (read/query side)
 ```
 
-### Files
+This is a CQRS-style split: Redis is the command/write store, Elasticsearch is
+the query/read store, and RabbitMQ is the event bus that keeps them eventually
+consistent while decoupling the two services.
 
-| File | Role |
+## Repository layout
+
+| Path | Role |
 |------|------|
-| `app.py` | Flask web server — the REST endpoints |
-| `oauth.py` | Google OAuth 2.0 bearer-token verification |
-| `use_case_schema.py` | JSON Schema describing a valid plan |
-| `redis_config.py` | Redis client (fast key/value store) |
-| `rabbitmq_config.py` | Publishes change messages to the queue |
-| `consumer.py` | Background worker — drains the queue into Elasticsearch |
-| `elasticsearch_config.py` | Index setup (parent-child mapping) and delete logic |
-| `helper_functions.py` | ETag generation for caching / concurrency |
-| `test_queries.py` | Example Elasticsearch queries (manual testing) |
-| `kibana_queries.md` | Raw queries to paste into Kibana |
+| `nest-api/` | The NestJS + GraphQL API (resolvers, Redis & RabbitMQ providers, OAuth guard). See `nest-api/README.md`. |
+| `consumer.py` | Background worker — drains the RabbitMQ queue and indexes into Elasticsearch. |
+| `elasticsearch_config.py` | Elasticsearch index setup (parent-child mapping) and delete logic. |
+| `test_queries.py` | Example Elasticsearch parent-child queries (manual testing). |
+| `kibana_queries.md` | Raw queries to paste into Kibana / Dev Tools. |
+| `requirements.txt` | Python dependencies for the consumer. |
+| `.env.example` | Template for environment variables. |
 
 ## Prerequisites
 
@@ -45,45 +52,44 @@ Running instances of:
 
 - **Redis**
 - **RabbitMQ**
-- **Elasticsearch** (with a compatible client; see `requirements.txt`)
-
-## Setup
-
-```bash
-# 1. Create and activate a virtual environment
-python -m venv venv
-source venv/bin/activate        # Windows: venv\Scripts\activate
-
-# 2. Install dependencies
-pip install -r requirements.txt
-
-# 3. Configure environment variables
-cp .env.example .env
-# then edit .env with your own values
-```
+- **Elasticsearch** (7.x; the consumer pins the Python client to v7)
 
 ## Running
 
-Start the two processes in separate terminals (both need the `.env` and the
-backing services running):
+**1. The API (NestJS + GraphQL).** Full instructions in
+[`nest-api/README.md`](nest-api/README.md):
 
 ```bash
-# Terminal 1 — the API (http://localhost:8080)
-python app.py
+cd nest-api
+npm install
+cp .env.example .env       # AUTH_DISABLED=true by default for local testing
+npm run start:dev          # http://localhost:3000/graphql
+```
 
-# Terminal 2 — the background indexer
+**2. The indexer (Python consumer).** In a separate terminal, with Elasticsearch
+running:
+
+```bash
+python -m venv venv
+source venv/bin/activate
+pip install pika "elasticsearch>=7.17,<8" python-dotenv
 python consumer.py
 ```
 
-## API
+The consumer reads the same RabbitMQ queue the API publishes to, so writes flow
+through to Elasticsearch automatically.
 
-All endpoints require a valid Google ID token:
-`Authorization: Bearer <token>`.
+## API operations
 
-| Method | Path | Description |
-|--------|------|-------------|
-| `GET` | `/` | Health/welcome message |
-| `POST` | `/plans` | Create a plan (validated against the schema) |
-| `GET` | `/plans/<id>` | Fetch a plan (supports `If-None-Match` → `304`) |
-| `PATCH` | `/plans/<id>` | Partial update (supports `If-Match` → `412` on conflict) |
-| `DELETE` | `/plans/<id>` | Delete a plan and all its nested objects |
+The GraphQL API (all requiring a valid Google ID token unless `AUTH_DISABLED`):
+
+| Operation | Type | Description |
+|-----------|------|-------------|
+| `plan(objectId)` | query | Fetch a plan |
+| `createPlan(input)` | mutation | Create a plan (validated input) |
+| `patchPlan(objectId, patch, ifMatch)` | mutation | Partial update with optimistic concurrency |
+| `deletePlan(objectId, ifMatch)` | mutation | Delete a plan and its nested objects |
+
+Each `Plan` exposes a computed `etag` field; pass it back as `ifMatch` on
+`patchPlan` / `deletePlan` for optimistic concurrency (the GraphQL equivalent of
+an HTTP 412).
