@@ -1,0 +1,9 @@
+Flask
+flask-cors
+jsonschema
+redis
+pika
+elasticsearch
+python-jose
+requests
+python-dotenv
